@@ -527,16 +527,47 @@ async function verifyOne(http, pair, kindHint) {
     const poolId = addr;
     try {
       const sv = new ethers.Contract(V4_STATE_VIEW, ABIS.V4_STATE, http);
-      const s = await rpcRetry(() => sv.getSlot0(poolId));
+      const s = await rpcRetry(() => sv.getSlot0(poolId)).catch(() => null);
+      if (!s) return null; // poolId od DexScreener ne postoi on-chain -> drop (bez guess!)
       sqrtPriceX96 = s.sqrtPriceX96;
       tick = Number(s.tick);
       protocolFee = Number(s.protocolFee);
       const lp = Number(s.lpFee);
       effectiveFee = lp;
-      fee = lp;
       lastKnownFee = lp;
       const liq = new ethers.Contract(V4_STATE_VIEW, ABIS.V4_LIQ, http);
       liquidity = await rpcRetry(() => liq.getLiquidity(poolId));
+      // VRATI go ISTINSKIOT PoolKey: deriviraj komponenti i proveri keccak == poolId.
+      // fee MORA da e RAW PoolKey.fee (0x800000 za dynamic), NE tekovniot lpFee!
+      const WETH = '0x4200000000000000000000000000000000000006';
+      const coder = ethers.AbiCoder.defaultAbiCoder();
+      const t0 = token0.toLowerCase(), t1 = token1.toLowerCase();
+      const prs = new Set([t0 + '|' + t1]);
+      if (t0 === WETH || t1 === WETH) prs.add((t0 === WETH ? ZERO : t0) + '|' + (t1 === WETH ? ZERO : t1));
+      const feeCands = [...new Set([lp, 0x800000, 100, 500, 2500, 3000, 10000])].filter((f) => f >= 0 && f <= 0xffffff);
+      const tsCands = [1, 2, 5, 10, 20, 30, 60, 100, 200];
+      let matched = null;
+      for (const pr of prs) {
+        let [c0, c1] = pr.split('|');
+        if (c0 > c1) [c0, c1] = [c1, c0]; // currency0 < currency1
+        for (const f of feeCands) {
+          for (const ts of tsCands) {
+            const h = ethers.keccak256(coder.encode(
+              ['address', 'address', 'uint24', 'int24', 'address'],
+              [c0, c1, f, ts, ZERO]));
+            if (h.toLowerCase() === poolId.toLowerCase()) { matched = { f, ts }; break; }
+          }
+          if (matched) break;
+        }
+        if (matched) break;
+      }
+      if (!matched) {
+        // hooks != 0 ili exotichen fee/ts — komponentite se nepoznati bez Initialize
+        // event; swap so vishka komponenti ke revertnue -> drop za sigurnost.
+        return null;
+      }
+      fee = matched.f;          // RAW PoolKey.fee
+      tickSpacing = matched.ts; // istinska tickSpacing (bez guess)
     } catch (e) {
       return null;
     }
@@ -714,8 +745,19 @@ async function getPoolsDexScreener() {
 
   const verified = verifiedRaw.filter(Boolean);
 
+  // ── 4.5) Dedup po realen poolId (2 DexScreener zapisa moze da se istiot V4 pool) ──
+  const seenPid = new Set();
+  const deduped = [];
+  for (const p of verified) {
+    const pid = (p.pool || '').toLowerCase();
+    if (seenPid.has(pid)) continue;
+    seenPid.add(pid);
+    deduped.push(p);
+  }
+  if (deduped.length !== verified.length) log(`  dedup po poolId: ${verified.length} -> ${deduped.length}`);
+
   // ── 5) Sortiraj po score ──
-  const scored = verified
+  const scored = deduped
     .map((p) => ({ ...p, score: 0.8 * p.volume24h + 0.2 * p.tvlUsd }))
     .sort((a, b) => b.score - a.score);
 
