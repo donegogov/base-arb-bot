@@ -396,6 +396,9 @@ async function verifyOne(http, pair, kindHint) {
       } else {
         dynFee = true;
       }
+      // V3 pool bez fee (fee() ne vrati validna vrednost): matematikata so 0 fee
+      // precentuva dobivka -> mrtvi kandidati. Skip.
+      if (dynFee) return null;
     } catch (e) {
       return null;
     }
@@ -515,6 +518,8 @@ async function verifyOne(http, pair, kindHint) {
         if (f > 0 && f < 1000000) { effectiveFee = f; fee = f; lastKnownFee = f; }
         else dynFee = true;
       } else dynFee = true;
+      // Hybrid pool bez fee -> istiot problem (0 fee matematika). Skip.
+      if (dynFee) return null;
       const rawTs = await http.call({ to: addr, data: '0xd0c93a7c' }).catch(() => null);
       if (rawTs && rawTs !== '0x' && rawTs.length - 2 >= 64) {
         const v = Number(BigInt.asIntN(32, BigInt.asUintN(32, BigInt('0x' + rawTs.slice(2, 66)))));
