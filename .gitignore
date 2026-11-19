@@ -1,0 +1,17 @@
+.env
+node_modules/
+target/
+dist/
+out/
+cache/
+broadcast/
+arb-contract/lib/
+*.log
+pools-cache.json
+pools_with_routes.json
+mock_pools.json
+pools_base.json
+*.py
+.gitignore.bak
+arb-contract/broadcast/
+.DS_Store
