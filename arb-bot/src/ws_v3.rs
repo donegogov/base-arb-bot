@@ -74,6 +74,31 @@ mod v2 {
     }
 }
 
+mod mintburn {
+    alloy::sol! {
+        // Uniswap V3 Mint/Burn — isti se kaj Pancake V3 i Slipstream (V3-kompatibilni).
+        event Mint(
+            address indexed sender,
+            address indexed owner,
+            int24 tickLower,
+            int24 tickUpper,
+            uint128 amount,
+            uint256 amount0,
+            uint256 amount1
+        );
+        event Burn(
+            address indexed owner,
+            int24 tickLower,
+            int24 tickUpper,
+            uint128 amount,
+            uint256 amount0,
+            uint256 amount1
+        );
+        // Uniswap V2 Sync — rezervi (Aerodrome classic / Solidly / Sushi V2)
+        event Sync(uint112 reserve0, uint112 reserve1);
+    }
+}
+
 type LogStream = Pin<Box<dyn Stream<Item = (u8, Log)> + Send>>;
 
 
@@ -110,13 +135,20 @@ pub async fn run(ws: &WsProvider, ctx: Arc<Ctx>) -> Result<()> {
     // VNIMANIE: prazen address filter = SITE adresi, zatoa se pretplatuvame samo ako ima pool-ovi.
 
     if !pancake_addrs.is_empty() {
-        let f = Filter::new().address(pancake_addrs.clone()).event_signature(pancake::Swap::SIGNATURE_HASH);
+        // Pancake Swap + Mint + Burn vo EDEN filter (topic0 OR).
+        let f = Filter::new()
+            .address(pancake_addrs.clone())
+            .topic0(vec![
+                pancake::Swap::SIGNATURE_HASH,
+                mintburn::Mint::SIGNATURE_HASH,
+                mintburn::Burn::SIGNATURE_HASH,
+            ]);
         let sub = subscribe_swaps(ws, &f).await?;
         streams.push(sub.into_stream().map(|l| (1u8, l)).boxed());
     }
     // VAZHNO: public/RPC node-ovi imaat WS request limit (15/sec) — nema smisla
     // 5 odvoeni podpiski. Zatoa: uni + hydrex vo EDEN filter so topic OR.
-    // EDEN filter za uni + hydrex + v2 (topic0 OR) — 1 podpiska namesto 3.
+    // EDEN filter za uni + hydrex + v2 + Mint/Burn/Sync (topic0 OR) — 1 podpiska.
     let mut or_addrs: Vec<Address> = Vec::new();
     or_addrs.extend(uni_addrs.iter().copied());
     or_addrs.extend(hydrex_addrs.iter().copied());
@@ -128,6 +160,9 @@ pub async fn run(ws: &WsProvider, ctx: Arc<Ctx>) -> Result<()> {
                 uni::Swap::SIGNATURE_HASH,
                 hydrex::Swap::SIGNATURE_HASH,
                 v2::Swap::SIGNATURE_HASH,
+                mintburn::Mint::SIGNATURE_HASH,
+                mintburn::Burn::SIGNATURE_HASH,
+                mintburn::Sync::SIGNATURE_HASH,
             ]);
         match subscribe_swaps(ws, &f).await {
             Ok(sub) => {
@@ -137,6 +172,12 @@ pub async fn run(ws: &WsProvider, ctx: Arc<Ctx>) -> Result<()> {
                         3u8
                     } else if t0 == Some(v2::Swap::SIGNATURE_HASH) {
                         2u8
+                    } else if t0 == Some(mintburn::Mint::SIGNATURE_HASH) {
+                        4u8
+                    } else if t0 == Some(mintburn::Burn::SIGNATURE_HASH) {
+                        5u8
+                    } else if t0 == Some(mintburn::Sync::SIGNATURE_HASH) {
+                        6u8
                     } else {
                         0u8
                     };
@@ -175,6 +216,42 @@ async fn handle(ctx: &Arc<Ctx>, log: &Log, ev_kind: u8) -> Result<()> {
 
     let now = now_ms();
     ctx.last_event_ms.store(now, Ordering::Relaxed);
+
+    if ev_kind == 4 || ev_kind == 5 {
+        // ── Mint / Burn (V3-stil pool): LIKVIDNOSTA se smeni. Event-ot nema
+        // vkupna likvidnost (samo delta po tick-range) → ne mozeme lokalno da
+        // presmetame. scan_pool pravi prescan refresh (250ms global throttle)
+        // na SITE pool-ovi vo rutite VKLUCI go i event-pool-ot (updated_at mu
+        // e star → refresh go prepisuva). Istiot pat kako za swap, so throttle
+        // → bez RPC oluja pri burst od mint/burn.
+        static MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let c = MB.fetch_add(1, Ordering::Relaxed) + 1;
+        if c % 100 == 1 {
+            tracing::info!("mint/burn event #{} pool={}", c, idx);
+        }
+        let ctx2 = ctx.clone();
+        tokio::spawn(async move {
+            scan_arb::scan_pool(&ctx2, idx).await;
+        });
+        return Ok(());
+    }
+
+    if ev_kind == 6 {
+        // ── V2 Sync: event-ot GI NOSI rezervite (reserve0/reserve1) → lokalno.
+        let d = mintburn::Sync::decode_log_data(&log.inner.data, true)?;
+        {
+            let mut g = ctx.pools.write().await;
+            let p = &mut g[idx];
+            p.reserve0 = U256::from(d.reserve0);
+            p.reserve1 = U256::from(d.reserve1);
+            p.updated_at = now;
+        }
+        let ctx2 = ctx.clone();
+        tokio::spawn(async move {
+            scan_arb::scan_pool(&ctx2, idx).await;
+        });
+        return Ok(());
+    }
 
     if ev_kind == 2 {
         // ── V2 Swap: nemame direktno rezervi od event-ot → refresh preku RPC.
