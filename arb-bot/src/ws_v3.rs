@@ -136,6 +136,7 @@ pub async fn run(ws: &WsProvider, ctx: Arc<Ctx>) -> Result<()> {
 
     if !pancake_addrs.is_empty() {
         // Pancake Swap + Mint + Burn vo EDEN filter (topic0 OR).
+        // VAZNO: Mint/Burn mora da se klasificiraat (4/5), ne site kako Swap (1)!
         let f = Filter::new()
             .address(pancake_addrs.clone())
             .topic0(vec![
@@ -144,7 +145,18 @@ pub async fn run(ws: &WsProvider, ctx: Arc<Ctx>) -> Result<()> {
                 mintburn::Burn::SIGNATURE_HASH,
             ]);
         let sub = subscribe_swaps(ws, &f).await?;
-        streams.push(sub.into_stream().map(|l| (1u8, l)).boxed());
+        let stream = sub.into_stream().map(|l| {
+            let t0 = l.topics().first().copied();
+            let k = if t0 == Some(mintburn::Mint::SIGNATURE_HASH) {
+                4u8
+            } else if t0 == Some(mintburn::Burn::SIGNATURE_HASH) {
+                5u8
+            } else {
+                1u8
+            };
+            (k, l)
+        });
+        streams.push(stream.boxed());
     }
     // VAZHNO: public/RPC node-ovi imaat WS request limit (15/sec) — nema smisla
     // 5 odvoeni podpiski. Zatoa: uni + hydrex vo EDEN filter so topic OR.
