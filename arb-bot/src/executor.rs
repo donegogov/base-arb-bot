@@ -468,11 +468,8 @@ pub async fn run_once(ctx: Arc<Ctx>, rx: &mut mpsc::UnboundedReceiver<Opportunit
                 }
             })
             .collect();
-        // Sortiraj RASTECHKI po chist profit -> najblisku do pragot.
-        // Zoshto ne najgolemata: 95% od vistinskite arbitrazhi se ~10 centi; preterani
-        // brojki se skoro sekogash lazhni (stara sostojba). Zatoa zemame najbliskata
-        // do pragot = najverojatno vistinska.
-        in_range.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        // Sortiraj OPAGJACHKI po chist profit -> zemame NAJGOLEMATA (po baranje).
+        in_range.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         let n = in_range.len();
         let mut selected: Vec<Prepared> = Vec::with_capacity(1);
         if let Some((clean_usd, best)) = in_range.into_iter().next() {
