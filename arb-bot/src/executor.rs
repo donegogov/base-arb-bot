@@ -60,7 +60,7 @@ sol! {
         uint256 minOut;
         uint160 sqrtPriceLimitX96;
     }
-    function executeArb(bool isFlashLoan, uint256 borrowAmount, uint256 minProfit, SwapStep[] swaps, uint256 deadline);
+    function executeArb(bool isFlashLoan, uint256 borrowAmount, uint256 minProfit, SwapStep[] swaps, uint256 deadline) returns (uint256);
 }
 
 const UNI_ROUTER: Address = address!("2626664c2603336E57B271c5C0b26F421741e481");
@@ -100,6 +100,12 @@ struct Cfg {
     v3_direct: bool,
     min_out_bps: u64,
     min_profit_wei: U256,
+    /// Min profit vo USD (ARB_MIN_PROFIT_USD) — pretvoreno vo ETH po ZHIVA cena.
+    pub min_profit_usd: f64,
+    /// Kolku najgolemi kandidati odat na SIM (estimateGas) — ARB_SIM_TOP_N.
+    pub sim_top_n: usize,
+    /// SIM odat samo kandidati so scanner-net >= ova (USD) — ARB_SIM_MIN_USD.
+    pub sim_min_usd: f64,
     tx_cooldown_ms: u64,
     pub route_quoter: bool,
     gas_limit_base: u64,
@@ -138,6 +144,9 @@ impl Cfg {
             min_out_bps: env_f64("ARB_MIN_OUT_BPS", 9000.0) as u64,
             // minProfit vo wei WETH shto kontraktot go bara na kraj (dovolno da go pokrie gas-ot)
             min_profit_wei: f64_to_u256(env_f64("ARB_MIN_PROFIT_ETH", 0.00005) * 1e18),
+            min_profit_usd: env_f64("ARB_MIN_PROFIT_USD", 0.09),
+            sim_top_n: env_f64("ARB_SIM_TOP_N", 5.0).max(1.0) as usize,
+            sim_min_usd: env_f64("ARB_SIM_MIN_USD", 0.10),
             tx_cooldown_ms: env_f64("ARB_TX_COOLDOWN_MS", 10000.0) as u64,
             route_quoter: std::env::var("ARB_ROUTE_QUOTER").map(|v| v.trim() == "1").unwrap_or(true),
             gas_limit_base: env_f64("ARB_GAS_LIMIT_BASE", 300000.0) as u64,
@@ -282,13 +291,13 @@ fn f64_to_u256(value: f64) -> U256 {
     U256::from(mantissa) << (exponent as usize)
 }
 
-fn calldata(o: &Opportunity, swaps: Vec<SwapStep>, cfg: &Cfg) -> Bytes {
+fn calldata(o: &Opportunity, swaps: Vec<SwapStep>, cfg: &Cfg, min_profit: U256) -> Bytes {
     let deadline = U256::from(now_ms() / 1000 + 60);
     Bytes::from(
         executeArbCall {
             isFlashLoan: cfg.flash,
             borrowAmount: o.amount_in,
-            minProfit: cfg.min_profit_wei,
+            minProfit: min_profit,
             swaps,
             deadline,
         }
@@ -376,16 +385,38 @@ pub async fn run_once(ctx: Arc<Ctx>, rx: &mut mpsc::UnboundedReceiver<Opportunit
         // gradi calldata za site (eden read lock za site)
         struct Prepared {
             o: Opportunity,
+            swaps: Vec<SwapStep>,
+            /// Calldata za PRATANJE (so realen minProfit).
             data: Bytes,
+            /// Calldata za SIM (minProfit=0 — za da ja dobieme TOCNATA profit brojka).
+            sim_data: Bytes,
             /// Gas od eth_estimateGas na pending sostojba (0 = ne e estimirano).
             gas: u64,
+            /// TOCEN profit od eth_call na executeArb (kontraktot go vraka).
+            exact_profit_eth: f64,
         }
+        // MIN PROFIT vo ETH od ZIVATA ETH cena (main.rs ja azurira na 30s):
+        // 9 centi = ARB_MIN_PROFIT_USD / eth_price. Floor: ARB_MIN_PROFIT_ETH.
+        let live_cents = ctx.eth_price_cents.load(std::sync::atomic::Ordering::Relaxed);
+        let eth_price_now = if live_cents > 0 { live_cents as f64 / 100.0 } else { cfg.eth_price_usd };
+        let min_profit_wei = f64_to_u256((cfg.min_profit_usd / eth_price_now).max(u256_to_f64(cfg.min_profit_wei) / 1e18) * 1e18);
+        tracing::info!(
+            "minProfit: {:.6} ETH (${:.2} @ ETH=${:.0})",
+            u256_to_f64(min_profit_wei) / 1e18, cfg.min_profit_usd, eth_price_now
+        );
         let mut prepared: Vec<Prepared> = Vec::with_capacity(batch.len());
         {
             let g = ctx.pools.read().await;
             for o in batch {
                 match build_swaps(&ctx, g.as_slice(), &o, &cfg) {
-                    Ok(s) => prepared.push(Prepared { data: calldata(&o, s, &cfg), o, gas: 0 }),
+                    Ok(s) => prepared.push(Prepared {
+                        data: calldata(&o, s.clone(), &cfg, min_profit_wei),
+                        sim_data: calldata(&o, s.clone(), &cfg, U256::ZERO),
+                        swaps: s,
+                        o,
+                        gas: 0,
+                        exact_profit_eth: 0.0,
+                    }),
                     Err(e) => tracing::debug!("skip route {}: {e}", o.route_idx),
                 }
             }
@@ -394,8 +425,21 @@ pub async fn run_once(ctx: Arc<Ctx>, rx: &mut mpsc::UnboundedReceiver<Opportunit
             continue;
         }
 
-        // ===== 1) QUOTER: SITE prilike paralelno na pending sostojba =====
-        // (ne preku Multicall3: executeArb e onlyOwner -> msg.sender bi bil multicall-ot)
+        // ===== 1) QUOTER: SAMO TOP N (najgolemi po skener-net) na SIM =====
+        // Ne SIM-iraj gi site (81 kandidati = 100ms+ i pratile na najslabite).
+        // Sortiraj opagjachki po scanner-net, zemi top N (ARB_SIM_TOP_N).
+        // SAMO kandidati so scanner-net >= ARB_SIM_MIN_USD (10 centi), pa top N.
+        let live_cents = ctx.eth_price_cents.load(std::sync::atomic::Ordering::Relaxed);
+        let eth_price_now = if live_cents > 0 { live_cents as f64 / 100.0 } else { cfg.eth_price_usd };
+        let sim_min_eth = cfg.sim_min_usd / eth_price_now;
+        prepared.retain(|p| p.o.net_profit_eth >= sim_min_eth);
+        // NAJMALI 5 nad pragot (rastecki) — najmali se najverojatno vistinski;
+        // golemite skener-brojki se cesto lazhni (stara sostojba).
+        prepared.sort_by(|a, b| a.o.net_profit_eth.partial_cmp(&b.o.net_profit_eth).unwrap_or(std::cmp::Ordering::Equal));
+        if prepared.len() > cfg.sim_top_n {
+            prepared.truncate(cfg.sim_top_n);
+        }
+        tracing::info!("SIM pool: {} kandidati (>= ${:.2} scanner-net, najmali {})", prepared.len(), cfg.sim_min_usd, cfg.sim_top_n);
         let mut winners: Vec<Prepared> = Vec::new();
         // Ako sme zastanale poradi mnogu reverta, ne prakajme (no prodolzhuvame da skenirame)
         if HALTED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -406,26 +450,61 @@ pub async fn run_once(ctx: Arc<Ctx>, rx: &mut mpsc::UnboundedReceiver<Opportunit
             // eth_estimateGas = isto kako eth_call (1 RPC povik), no vrakja i TOCHEN gas.
             // Zatoa estimacijata NE odzema dopolnitelno vreme — ja zamenuvame SIM-ot.
             let sims = futures_util::future::join_all(prepared.into_iter().map(|p| {
-                let tx = build_tx(&cfg, from, p.data.clone(), None, chain_id, p.o.hops);
+                // SIM: golеm gas limit -> estimateGas go vrakja TOCHNIOT gas.
+                // PARALELNO: eth_call na executeArb (minProfit=0) -> kontraktot go vraka
+                // TOCNIOT profit (uint256). from=owner za onlyOwner proverkata.
+                let tx = build_tx_gas(&cfg, from, p.sim_data.clone(), None, chain_id, p.o.hops, 3_000_000);
+                let profit_tx = TransactionRequest::default()
+                    .from(from)
+                    .to(cfg.contract)
+                    .input(alloy::rpc::types::TransactionInput::new(p.sim_data.clone()))
+                    .gas_limit(3_000_000);
                 let provider = &provider;
                 async move {
                     let res = provider.estimate_gas(&tx).block(alloy::eips::BlockId::pending()).await;
-                    (res, p)
+                    let profit = provider
+                        .call(&profit_tx)
+                        .await
+                        .ok()
+                        .and_then(|out| executeArbCall::abi_decode_returns(&out, true).ok())
+                        .map(|r| u256_to_f64(r._0) / 1e18)
+                        .unwrap_or(0.0);
+                    (res, p, profit)
                 }
             }))
             .await;
             let total = sims.len();
-            for (res, mut p) in sims {
+            let mut ok_log: Vec<String> = Vec::new();
+            for (res, mut p, profit) in sims {
                 match res {
                     Ok(gas) => {
                         p.gas = gas;
-                        tracing::info!("SIM OK route={} net={:.6} ETH gas={}", p.o.route_idx, p.o.net_profit_eth, gas);
+                        p.exact_profit_eth = profit;
+                        tracing::info!(
+                            "SIM OK route={} EXACT_PROFIT={:.8} ETH (${:.3}) scanner={:.8} gas={}",
+                            p.o.route_idx, p.exact_profit_eth, p.exact_profit_eth * eth_price_for(cfg.eth_price_usd),
+                            p.o.net_profit_eth, gas
+                        );
+                        ok_log.push(format!(
+                            "{},route={},in={:.6},exact_profit={:.8},scanner={:.8},gas={}",
+                            now_ms(), p.o.route_idx, u256_to_f64(p.o.amount_in) / 1e18, p.exact_profit_eth, p.o.net_profit_eth, gas
+                        ));
                         winners.push(p);
                     }
                     Err(e) => tracing::info!("SIM FAIL route={}: {}", p.o.route_idx, short(&e.to_string())),
                 }
             }
             tracing::info!("SIM batch: {}/{} OK", winners.len(), total);
+            // ── ASINHRON ZAPIS vo txt (ne go koci botot) ──
+            if !ok_log.is_empty() {
+                let lines = ok_log.join("\n") + "\n";
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    if let Ok(mut f) = tokio::fs::OpenOptions::new().create(true).append(true).open("/opt/arb-bot/sim_ok.log").await {
+                        let _ = f.write_all(lines.as_bytes()).await;
+                    }
+                });
+            }
         } else {
             winners = prepared;
         }
@@ -451,25 +530,28 @@ pub async fn run_once(ctx: Arc<Ctx>, rx: &mut mpsc::UnboundedReceiver<Opportunit
         };
         let lo_eth = cfg.net_min_usd / eth_price;
         let hi_eth = cfg.net_max_usd / eth_price;
-        // ── CHIST PROFIT: net - gas ──
-        // net_profit_eth e on-chain profit (od kontraktot). Gasot go plakame ODLEVELNO
-        // od wallet-ot, zatoa treba da go odzememe za da dobieme "chist" profit.
+        // ── CHIST PROFIT: TOCEN profit (od kontraktot) - gas ──
         let gas_price_eth = cfg.max_fee_wei as f64 * 1e-18;
+        let min_profit_eth = u256_to_f64(min_profit_wei) / 1e18;
         let mut in_range: Vec<(f64, Prepared)> = winners
             .into_iter()
             .filter_map(|p| {
                 let gas_eth = if p.gas > 0 { p.gas as f64 * gas_price_eth } else { 0.0 };
-                let clean_eth = p.o.net_profit_eth - gas_eth;
+                let clean_eth = p.exact_profit_eth - gas_eth;
                 let clean_usd = clean_eth * eth_price;
-                if clean_eth >= lo_eth && clean_eth <= hi_eth {
+                // PRAGOT: TOCNIOT profit (od eth_call) mora da e >= minProfit (3 centi)
+                if p.exact_profit_eth >= min_profit_eth && clean_eth >= lo_eth && clean_eth <= hi_eth {
                     Some((clean_usd, p))
                 } else {
                     None
                 }
             })
             .collect();
-        // Sortiraj OPAGJACHKI po chist profit -> zemame NAJGOLEMATA (po baranje).
-        in_range.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        // Sortiraj RASTECHKI po chist profit -> najblisku do pragot.
+        // Zoshto ne najgolemata: 95% od vistinskite arbitrazhi se ~10 centi; preterani
+        // brojki se skoro sekogash lazhni (stara sostojba). Zatoa zemame najbliskata
+        // do pragot = najverojatno vistinska.
+        in_range.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         let n = in_range.len();
         let mut selected: Vec<Prepared> = Vec::with_capacity(1);
         if let Some((clean_usd, best)) = in_range.into_iter().next() {
@@ -607,6 +689,11 @@ fn build_tx_gas(cfg: &Cfg, from: Address, data: Bytes, nonce: Option<u64>, chain
     }
     tx.chain_id = Some(chain_id);
     tx
+}
+
+/// Pomosna: cena za log (staticna, samo za prikaz).
+fn eth_price_for(d: f64) -> f64 {
+    d
 }
 
 fn short(s: &str) -> String {

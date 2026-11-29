@@ -592,13 +592,15 @@ pub async fn scan_arb(
     _tokens: &Arc<Vec<TokenJson>>,
     affected: &[u32],
     weth_idx: usize,
+    target_profit_wei: u128,
 ) -> Vec<Opportunity> {
-    let config = cfg();
+    let mut config = cfg().clone();
+    config.target_profit_eth = target_profit_wei as f64 / 1e18; // ADAPTIVEN target
     let found = {
         let pools_guard = pools.read().await;
-        scan_sync(pools_guard.as_slice(), routes.as_slice(), affected, weth_idx, 0, config)
+        scan_sync(pools_guard.as_slice(), routes.as_slice(), affected, weth_idx, 0, &config)
     };
-    log_top(&found, config);
+    log_top(&found, &config);
     found
 }
 
@@ -610,14 +612,16 @@ pub async fn scan_all(
     routes: &Arc<Vec<RouteJson>>,
     weth_idx: usize,
     opp_tx: Option<&mpsc::UnboundedSender<Opportunity>>,
+    target_profit_wei: u128,
 ) -> Vec<Opportunity> {
-    let config = cfg();
+    let mut config = cfg().clone();
+    config.target_profit_eth = target_profit_wei as f64 / 1e18; // ADAPTIVEN target
     let all_routes: Vec<u32> = (0..routes.len() as u32).collect();
     let found = {
         let pools_guard = pools.read().await;
-        scan_sync(pools_guard.as_slice(), routes.as_slice(), &all_routes, weth_idx, 0, config)
+        scan_sync(pools_guard.as_slice(), routes.as_slice(), &all_routes, weth_idx, 0, &config)
     };
-    log_top(&found, config);
+    log_top(&found, &config);
     if let Some(tx) = opp_tx {
         for o in &found {
             let _ = tx.send(o.clone());
@@ -666,7 +670,15 @@ pub async fn scan_pool(ctx: &Ctx, pool_idx: usize) {
         }
     }
 
-    let found = scan_arb(&ctx.pools, &ctx.routes, &ctx.tokens, affected, ctx.weth_idx).await;
+    let found = scan_arb(
+        &ctx.pools,
+        &ctx.routes,
+        &ctx.tokens,
+        affected,
+        ctx.weth_idx,
+        ctx.sim_target_wei.load(std::sync::atomic::Ordering::Relaxed) as u128,
+    )
+    .await;
     tracing::debug!(
         "scan_pool: pool={} affected_routes={} found={}",
         pool_idx,

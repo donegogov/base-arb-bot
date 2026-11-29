@@ -171,7 +171,7 @@ pub async fn run(ws: &WsProvider, ctx: Arc<Ctx>) -> Result<()> {
             .topic0(vec![
                 uni::Swap::SIGNATURE_HASH,
                 hydrex::Swap::SIGNATURE_HASH,
-                v2::Swap::SIGNATURE_HASH,
+                // V2: Sync e dovolen (nosi rezervi direktno); V2 Swap ne ni treba (RPC refresh).
                 mintburn::Mint::SIGNATURE_HASH,
                 mintburn::Burn::SIGNATURE_HASH,
                 mintburn::Sync::SIGNATURE_HASH,
@@ -228,6 +228,15 @@ async fn handle(ctx: &Arc<Ctx>, log: &Log, ev_kind: u8) -> Result<()> {
 
     let now = now_ms();
     ctx.last_event_ms.store(now, Ordering::Relaxed);
+
+    if ev_kind <= 3 {
+        // ── Swap event: broj gi za da se VIDI deka swap-ovi teчат (sekoi 100-ti) ──
+        static SW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let c = SW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if c % 100 == 1 {
+            tracing::info!("SWAP event #{} pool={} kind={}", c, idx, ev_kind);
+        }
+    }
 
     if ev_kind == 4 || ev_kind == 5 {
         // ── Mint / Burn (V3-stil pool): LIKVIDNOSTA se smeni. Event-ot nema

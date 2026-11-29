@@ -11,7 +11,7 @@ import {FlashArbBaseV2} from "../src/FlashArbBaseV2.sol";
 ///
 /// Startuvaj:
 ///   forge script script/DeployV2.s.sol \
-///     --rpc-url https://restless-lively-market.base-mainnet.quiknode.pro/1648d9a066dc8b1a964a02ea5163547caace1fb8 \
+///     --rpc-url https://mainnet.base.org \
 ///     --broadcast --verify --etherscan-api-key $BASESCAN_API_KEY
 contract DeployV2 is Script {
     address constant BALANCER_VAULT = 0xBA12222222228d8Ba445958a75a0704d566BF2C8;

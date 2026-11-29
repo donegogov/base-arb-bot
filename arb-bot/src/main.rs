@@ -85,6 +85,7 @@ async fn main() -> Result<()> {
         http: http.clone(),
         prescan_refresh_ms,
         last_prescan_ms: AtomicU64::new(0),
+        sim_target_wei: AtomicU64::new((env_f64_price("ARB_TARGET_PROFIT_ETH", 0.000037) * 1e18).round() as u64),
         eth_price_cents: AtomicU64::new((env_f64_price("ETH_PRICE_USD", 2700.0) * 100.0).round() as u64),
     });
     tracing::info!("pre-scan refresh: {} ms throttle", prescan_refresh_ms);
@@ -100,7 +101,7 @@ async fn main() -> Result<()> {
         Ok(s) => tracing::info!("Bootstrap: {}/{} osvezeni (failed {}) za {:?}", s.refreshed, s.total, s.failed, t0.elapsed()),
         Err(e) => tracing::error!("Bootstrap failed: {e}"),
     }
-    let n = scan_arb::scan_all(&ctx.pools, &ctx.routes, ctx.weth_idx, Some(&ctx.opp_tx)).await.len();
+    let n = scan_arb::scan_all(&ctx.pools, &ctx.routes, ctx.weth_idx, Some(&ctx.opp_tx), ctx.sim_target_wei.load(std::sync::atomic::Ordering::Relaxed) as u128).await.len();
     tracing::info!("Inicijalen scan: {n} prilike");
 
     // ─── 5. Executor: troshi prilike od kanalot i prakja tx ───
@@ -143,7 +144,7 @@ async fn main() -> Result<()> {
                 match multicall::refresh_all(&http, &ctx).await {
                     Ok(s) => {
                         tracing::info!("Refresh: {}/{} (failed {}) {:?}", s.refreshed, s.total, s.failed, st.elapsed());
-                        scan_arb::scan_all(&ctx.pools, &ctx.routes, ctx.weth_idx, Some(&ctx.opp_tx)).await;
+                        scan_arb::scan_all(&ctx.pools, &ctx.routes, ctx.weth_idx, Some(&ctx.opp_tx), ctx.sim_target_wei.load(std::sync::atomic::Ordering::Relaxed) as u128).await;
                     }
                     Err(e) => tracing::error!("Refresh error: {e}"),
                 }

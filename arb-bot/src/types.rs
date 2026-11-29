@@ -257,6 +257,9 @@ pub struct Ctx {
     pub prescan_refresh_ms: u64,
     /// Posleden pre-scan refresh (unix ms) — sprecuva prechsta RPC povici.
     pub last_prescan_ms: AtomicU64,
+    /// ADAPTIVEN skener target (wei): 1 centi baza, kachuva se po 1 centi ako
+    /// SIM-ot (estimateGas) e preoptovaren, spushta se koga e relaksiran.
+    pub sim_target_wei: AtomicU64,
     /// Vistinska cena na ETH vo centi (x100), osvezuvana na sekoi 30s.
     /// Se koristi za konverzija na ARB_NET_MIN_USD/MAX_USD vo ETH.
     pub eth_price_cents: AtomicU64,

@@ -15,3 +15,4 @@ pools_base.json
 .gitignore.bak
 arb-contract/broadcast/
 .DS_Store
+.env.local*

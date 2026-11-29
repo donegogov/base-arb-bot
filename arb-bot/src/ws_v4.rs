@@ -104,6 +104,11 @@ async fn handle(ctx: &Arc<Ctx>, log: &Log, kind: u8) -> Result<()> {
     let d = Swap::decode_log_data(&log.inner.data, true)?;
     let Some(&idx) = ctx.id_to_idx.get(&d.id) else { return Ok(()) };
     ctx.last_event_ms.store(now, Ordering::Relaxed);
+    static SW4: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let c = SW4.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if c % 100 == 1 {
+        tracing::info!("V4 SWAP event #{} pool={}", c, idx);
+    }
     {
         let mut g = ctx.pools.write().await;
         let p = &mut g[idx];

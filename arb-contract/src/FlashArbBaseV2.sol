@@ -177,6 +177,8 @@ contract FlashArbBaseV2 {
   bytes32 private _pendingFlash;
   address private _activePool;
   uint256 private _activeMaxIn;
+  /// Posleden profit (wei) — za executeArb da go vrati (flash granka).
+  uint256 private _lastProfit;
 
   modifier nonReentrant() {
     require(_locked == 1, "reentrant");
@@ -225,7 +227,7 @@ contract FlashArbBaseV2 {
     uint256 minProfit,
     Swap[] calldata swaps,
     uint256 deadline
-  ) external onlyOwner nonReentrant {
+  ) external onlyOwner nonReentrant returns (uint256) {
     require(block.timestamp <= deadline, "expired");
     require(swaps.length >= 2, "need >= 2 hops");
     require(_isWethLike(swaps[0].tokenIn, swaps[0].poolType), "first tokenIn != WETH");
@@ -242,15 +244,17 @@ contract FlashArbBaseV2 {
       _pendingFlash = keccak256(data);
       IBalancerVault(balancerVault).flashLoan(address(this), tokens, amounts, data);
       require(_pendingFlash == bytes32(0), "flash not executed");
+      return _lastProfit;
     } else {
       uint256 before = IERC20(weth).balanceOf(address(this));
       require(before >= borrowAmount, "not enough balance");
       uint256 rest = before - borrowAmount;
       _runArb(params, borrowAmount);
       uint256 out = IERC20(weth).balanceOf(address(this)) - rest;
-      require(out > borrowAmount, "no profit");
-      require(out - borrowAmount >= minProfit, "min profit");
+      require(out > borrowAmount, "no profit"); // samo flash vrakjanje + bilo kakva razlika
+      // BEZ minProfit — botot odlucuva (kontraktot prifaka i 0.1 centi)
       emit ArbExecuted(out - borrowAmount, borrowAmount, swaps.length, false);
+      return out - borrowAmount;
     }
   }
 
@@ -274,10 +278,11 @@ contract FlashArbBaseV2 {
     uint256 out = IERC20(weth).balanceOf(address(this)) - before;
 
     uint256 repay = borrowAmount + feeAmounts[0];
-    require(out > repay, "no profit");
-    require(out - repay >= params.minProfit, "min profit");
+    require(out > repay, "no profit"); // samo flash vrakjanje + bilo kakva razlika
+    // BEZ minProfit — botot odlucuva
 
     _safeTransfer(weth, balancerVault, repay);
+    _lastProfit = out - repay;
     emit ArbExecuted(out - repay, borrowAmount, params.swaps.length, true);
   }
 
