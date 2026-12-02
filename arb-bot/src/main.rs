@@ -69,7 +69,7 @@ async fn main() -> Result<()> {
     let http_url = std::env::var("HTTP_RPC").context("HTTP_RPC")?;
     let http: HttpProvider = ProviderBuilder::new().on_http(http_url.parse()?);
     // Pre-scan refresh: 0 = isklucheno; inaku min interval vo ms megju dva refresha
-    let prescan_refresh_ms = env_u64("ARB_PRESCAN_REFRESH_MS", 250);
+    let prescan_refresh_ms = env_u64("ARB_PRESCAN_REFRESH_MS", 0);
 
     let (opp_tx, opp_rx) = mpsc::unbounded_channel();
     let ctx = Arc::new(Ctx {

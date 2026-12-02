@@ -118,6 +118,15 @@ struct Cfg {
     net_min_usd: f64,  // ARB_NET_MIN_USD: dolna granica na ocekuvan net (default 0.09 USD)
     net_max_usd: f64,  // ARB_NET_MAX_USD: gorna granica na ocekuvan net (default 1.0 USD)
     eth_price_usd: f64, // ETH_PRICE_USD: za konverzija ETH->USD vo izborot
+    /// ARB_TIP_SHARE: del od TOCNIOT profit shto se dava kako priority fee (0.0..0.95).
+    tip_share: f64,
+    /// ARB_MAX_PRIORITY_GWEI: gornja granica na priority fee.
+    max_priority_wei: u128,
+    /// ARB_SIM_MODE: "call" (1 eth_call) ili "estimate" (estimateGas + call).
+    sim_estimate: bool,
+    /// ARB_GAS_EST_*: ocenka na iskoristen gas koga nema estimateGas.
+    gas_est_base: u64,
+    gas_est_per_hop: u64,
 }
 
 impl Cfg {
@@ -159,6 +168,11 @@ impl Cfg {
             net_min_usd: env_f64("ARB_NET_MIN_USD", 0.09),
             net_max_usd: env_f64("ARB_NET_MAX_USD", 1.0),
             eth_price_usd: env_f64("ETH_PRICE_USD", 2700.0),
+            tip_share: env_f64("ARB_TIP_SHARE", 0.3).clamp(0.0, 0.95),
+            max_priority_wei: (env_f64("ARB_MAX_PRIORITY_GWEI", 50.0) * 1e9) as u128,
+            sim_estimate: matches!(std::env::var("ARB_SIM_MODE").as_deref().map(str::trim), Ok("estimate")),
+            gas_est_base: env_f64("ARB_GAS_EST_BASE", 150000.0) as u64,
+            gas_est_per_hop: env_f64("ARB_GAS_EST_PER_HOP", 110000.0) as u64,
         })
     }
 }
@@ -323,7 +337,36 @@ pub async fn run_once(ctx: Arc<Ctx>, rx: &mut mpsc::UnboundedReceiver<Opportunit
         return Ok(());
     };
     let from = signer.address();
-    let provider = ProviderBuilder::new().wallet(EthereumWallet::from(signer)).on_http(http_url);
+    // SIM / nonce / receipt -> HTTP_RPC (tvojot lokalen nod).
+    let provider = ProviderBuilder::new().wallet(EthereumWallet::from(signer.clone())).on_http(http_url.clone());
+    // PRATANJE -> SEND_RPC (default: direktno Base sequencer; nema mempool).
+    let send_url: alloy::transports::http::reqwest::Url = std::env::var("SEND_RPC")
+        .unwrap_or_else(|_| "https://mainnet-sequencer.base.org".into())
+        .trim()
+        .parse()
+        .context("SEND_RPC")?;
+    let send_provider = ProviderBuilder::new().wallet(EthereumWallet::from(signer)).on_http(send_url.clone());
+    tracing::info!(
+        "executor: wallet {from}, contract {}, dry_run={}, v3_direct={}, send={}, tip_share={}, sim={}",
+        cfg.contract, cfg.dry_run, cfg.v3_direct, send_url, cfg.tip_share,
+        if cfg.sim_estimate { "estimate" } else { "call" }
+    );
+    // Base fee kesh (osvezhuva na 1s od lokalniot nod) - realna cena na gas.
+    let base_fee_wei = Arc::new(std::sync::atomic::AtomicU64::new(10_000_000));
+    {
+        let bf = base_fee_wei.clone();
+        let p = provider.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Ok(Some(b)) = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest, false.into()).await {
+                    if let Some(fee) = b.header.base_fee_per_gas {
+                        bf.store(fee, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            }
+        });
+    }
     tracing::info!(
         "executor: wallet {from}, contract {}, dry_run={}, v3_direct={}",
         cfg.contract, cfg.dry_run, cfg.v3_direct
@@ -394,6 +437,8 @@ pub async fn run_once(ctx: Arc<Ctx>, rx: &mut mpsc::UnboundedReceiver<Opportunit
             gas: u64,
             /// TOCEN profit od eth_call na executeArb (kontraktot go vraka).
             exact_profit_eth: f64,
+            /// Priority fee po gas (wei), presmetan od profit * ARB_TIP_SHARE / gas.
+            prio_wei: u128,
         }
         // MIN PROFIT vo ETH od ZIVATA ETH cena (main.rs ja azurira na 30s):
         // 9 centi = ARB_MIN_PROFIT_USD / eth_price. Floor: ARB_MIN_PROFIT_ETH.
@@ -416,6 +461,7 @@ pub async fn run_once(ctx: Arc<Ctx>, rx: &mut mpsc::UnboundedReceiver<Opportunit
                         o,
                         gas: 0,
                         exact_profit_eth: 0.0,
+                        prio_wei: 0,
                     }),
                     Err(e) => tracing::debug!("skip route {}: {e}", o.route_idx),
                 }
@@ -435,7 +481,8 @@ pub async fn run_once(ctx: Arc<Ctx>, rx: &mut mpsc::UnboundedReceiver<Opportunit
         prepared.retain(|p| p.o.net_profit_eth >= sim_min_eth);
         // NAJMALI 5 nad pragot (rastecki) — najmali se najverojatno vistinski;
         // golemite skener-brojki se cesto lazhni (stara sostojba).
-        prepared.sort_by(|a, b| a.o.net_profit_eth.partial_cmp(&b.o.net_profit_eth).unwrap_or(std::cmp::Ordering::Equal));
+        // NAJGOLEMI N po skener-net. SIM ja potvrduva vistinskata brojka.
+        prepared.sort_by(|a, b| b.o.net_profit_eth.partial_cmp(&a.o.net_profit_eth).unwrap_or(std::cmp::Ordering::Equal));
         if prepared.len() > cfg.sim_top_n {
             prepared.truncate(cfg.sim_top_n);
         }
@@ -460,16 +507,35 @@ pub async fn run_once(ctx: Arc<Ctx>, rx: &mut mpsc::UnboundedReceiver<Opportunit
                     .input(alloy::rpc::types::TransactionInput::new(p.sim_data.clone()))
                     .gas_limit(3_000_000);
                 let provider = &provider;
+                let sim_estimate = cfg.sim_estimate;
+                let gas_guess = cfg.gas_est_base + cfg.gas_est_per_hop * p.o.hops as u64;
                 async move {
-                    let res = provider.estimate_gas(&tx).block(alloy::eips::BlockId::pending()).await;
-                    let profit = provider
-                        .call(&profit_tx)
-                        .await
-                        .ok()
-                        .and_then(|out| executeArbCall::abi_decode_returns(&out, true).ok())
-                        .map(|r| u256_to_f64(r._0) / 1e18)
-                        .unwrap_or(0.0);
-                    (res, p, profit)
+                    if sim_estimate {
+                        let res = provider.estimate_gas(&tx).block(alloy::eips::BlockId::pending()).await;
+                        let profit = provider
+                            .call(&profit_tx)
+                            .await
+                            .ok()
+                            .and_then(|out| executeArbCall::abi_decode_returns(&out, true).ok())
+                            .map(|r| u256_to_f64(r._0) / 1e18)
+                            .unwrap_or(0.0);
+                        return (res.map_err(|e| anyhow!(e.to_string())), p, profit);
+                    }
+                    // BRZ pat: SAMO eden eth_call. Revert = nema prilika -> FAIL.
+                    let _ = &tx;
+                    match provider.call(&profit_tx).await {
+                        Ok(out) => {
+                            let profit = executeArbCall::abi_decode_returns(&out, true)
+                                .map(|r| u256_to_f64(r._0) / 1e18)
+                                .unwrap_or(0.0);
+                            if profit > 0.0 {
+                                (Ok(gas_guess), p, profit)
+                            } else {
+                                (Err(anyhow!("profit=0")), p, profit)
+                            }
+                        }
+                        Err(e) => (Err(anyhow!(e.to_string())), p, 0.0),
+                    }
                 }
             }))
             .await;
@@ -482,7 +548,7 @@ pub async fn run_once(ctx: Arc<Ctx>, rx: &mut mpsc::UnboundedReceiver<Opportunit
                         p.exact_profit_eth = profit;
                         tracing::info!(
                             "SIM OK route={} EXACT_PROFIT={:.8} ETH (${:.3}) scanner={:.8} gas={}",
-                            p.o.route_idx, p.exact_profit_eth, p.exact_profit_eth * eth_price_for(cfg.eth_price_usd),
+                            p.o.route_idx, p.exact_profit_eth, p.exact_profit_eth * eth_price_now,
                             p.o.net_profit_eth, gas
                         );
                         ok_log.push(format!(
@@ -530,34 +596,42 @@ pub async fn run_once(ctx: Arc<Ctx>, rx: &mut mpsc::UnboundedReceiver<Opportunit
         };
         let lo_eth = cfg.net_min_usd / eth_price;
         let hi_eth = cfg.net_max_usd / eth_price;
-        // ── CHIST PROFIT: TOCEN profit (od kontraktot) - gas ──
-        let gas_price_eth = cfg.max_fee_wei as f64 * 1e-18;
+        // ── CHIST PROFIT: TOCEN profit - tip - base fee * gas ──
+        // Tip = ARB_TIP_SHARE od tocniot profit, rasporeden po gas (Base podreduva po priority fee).
+        let base_fee = base_fee_wei.load(std::sync::atomic::Ordering::Relaxed) as f64;
         let min_profit_eth = u256_to_f64(min_profit_wei) / 1e18;
         let mut in_range: Vec<(f64, Prepared)> = winners
             .into_iter()
-            .filter_map(|p| {
-                let gas_eth = if p.gas > 0 { p.gas as f64 * gas_price_eth } else { 0.0 };
-                let clean_eth = p.exact_profit_eth - gas_eth;
+            .filter_map(|mut p| {
+                let gas = if p.gas > 0 { p.gas } else { cfg.gas_est_base + cfg.gas_est_per_hop * p.o.hops as u64 };
+                let tip_total_wei = p.exact_profit_eth * cfg.tip_share * 1e18;
+                let prio = ((tip_total_wei / gas as f64) as u128)
+                    .max(cfg.priority_wei)
+                    .min(cfg.max_priority_wei);
+                p.prio_wei = prio;
+                let cost_eth = gas as f64 * (base_fee + prio as f64) * 1e-18;
+                let clean_eth = p.exact_profit_eth - cost_eth;
                 let clean_usd = clean_eth * eth_price;
-                // PRAGOT: TOCNIOT profit (od eth_call) mora da e >= minProfit (3 centi)
                 if p.exact_profit_eth >= min_profit_eth && clean_eth >= lo_eth && clean_eth <= hi_eth {
                     Some((clean_usd, p))
                 } else {
+                    tracing::debug!("skip route {}: clean ${:.3}", p.o.route_idx, clean_usd);
                     None
                 }
             })
             .collect();
-        // Sortiraj RASTECHKI po chist profit -> najblisku do pragot.
-        // Zoshto ne najgolemata: 95% od vistinskite arbitrazhi se ~10 centi; preterani
-        // brojki se skoro sekogash lazhni (stara sostojba). Zatoa zemame najbliskata
-        // do pragot = najverojatno vistinska.
-        in_range.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        // NAJGOLEM chist profit prv (SIM vekje ja potvrdi brojkata).
+        in_range.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         let n = in_range.len();
         let mut selected: Vec<Prepared> = Vec::with_capacity(1);
         if let Some((clean_usd, best)) = in_range.into_iter().next() {
-            tracing::info!("CHIST PROFIT: ${:.3} (net ${:.3} - gas ${:.3})",
-                clean_usd, best.o.net_profit_eth * eth_price,
-                best.o.net_profit_eth * eth_price - clean_usd);
+            tracing::info!(
+                "CHIST PROFIT: ${:.3} (exact ${:.3}, tip {:.4} gwei, base {:.4} gwei)",
+                clean_usd,
+                best.exact_profit_eth * eth_price,
+                best.prio_wei as f64 / 1e9,
+                base_fee / 1e9
+            );
             selected.push(best);
         }
         if selected.is_empty() {
@@ -585,9 +659,13 @@ pub async fn run_once(ctx: Arc<Ctx>, rx: &mut mpsc::UnboundedReceiver<Opportunit
             }
             // gas = estimacija + 15% buffer (nikogash pod limitot od cfg)
             let limit_default = cfg.gas_limit_base + cfg.gas_limit_per_hop * p.o.hops as u64;
-            let gas = if p.gas > 0 { p.gas * 115 / 100 } else { limit_default };
-            let tx = build_tx_gas(&cfg, from, p.data, Some(nonce), chain_id, p.o.hops, gas);
-            match provider.send_transaction(tx).await {
+            // So estimate: tochen gas + 15%. So call-mode p.gas e samo ocenka -> golemiot limit.
+            let gas = if cfg.sim_estimate && p.gas > 0 { p.gas * 115 / 100 } else { limit_default };
+            let prio = if p.prio_wei > 0 { p.prio_wei } else { cfg.priority_wei };
+            let tx = build_tx_gas(&cfg, from, p.data, Some(nonce), chain_id, p.o.hops, gas)
+                .max_priority_fee_per_gas(prio)
+                .max_fee_per_gas(prio + cfg.max_fee_wei);
+            match send_provider.send_transaction(tx).await {
                 Ok(pending) => {
                     nonce += 1;
                     last_tx_ms = now_ms();
@@ -689,11 +767,6 @@ fn build_tx_gas(cfg: &Cfg, from: Address, data: Bytes, nonce: Option<u64>, chain
     }
     tx.chain_id = Some(chain_id);
     tx
-}
-
-/// Pomosna: cena za log (staticna, samo za prikaz).
-fn eth_price_for(d: f64) -> f64 {
-    d
 }
 
 fn short(s: &str) -> String {
